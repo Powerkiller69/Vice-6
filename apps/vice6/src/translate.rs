@@ -550,8 +550,9 @@ fn progress_line(shaders: usize, at: (usize, usize, u64, u64), secs: f64) -> Str
     )
 }
 
-/// Every shader found into the cache runs translate from.
-pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
+/// Every shader found into the cache runs translate from, returning how many
+/// distinct shaders are in the cache.
+pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<usize> {
     let cfg = vice6_core::Config::load()?;
     vice6_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let paths = crate::default_paths(paths)?;
@@ -604,16 +605,17 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
         });
     }
     let failed = failed.into_inner().unwrap_or_else(|e| e.into_inner());
+    let count = done.load(Ordering::Relaxed);
     println!(
         "{} shaders in the cache, {} do not translate, {:.0} s",
-        done.load(Ordering::Relaxed),
+        count,
         failed.values().map(|f| f.0).sum::<usize>(),
         started.elapsed().as_secs_f64()
     );
     for (why, (n, hash)) in failed {
         println!("  {n:>5}  {why}  (e.g. {hash})");
     }
-    Ok(())
+    Ok(count)
 }
 
 fn translate(

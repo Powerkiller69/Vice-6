@@ -128,10 +128,86 @@ pub fn used_pipelines_recorded() -> Result<bool> {
     }
 }
 
-pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>) -> Result<()> {
+/// Counts produced by [`run`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WarmSummary {
+    pub refused: usize,
+    pub warmed: usize,
+}
+
+/// Counts produced by [`into_library`] from the pipeline book, `warm-bad.txt`,
+/// and the pipelines stored/loaded into the host pipeline library.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LibrarySummary {
+    pub known: usize,
+    pub bad: usize,
+    pub in_library: usize,
+}
+
+/// Coverage report printed at the end of `vice6 convert`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ConvertCoverage {
+    pub shaders_in_cache: Option<usize>,
+    pub known: Option<usize>,
+    pub warmed: Option<usize>,
+    pub in_library: Option<usize>,
+    pub bad: Option<usize>,
+    pub no_host_pipeline: Option<usize>,
+    pub not_covered: Option<usize>,
+}
+
+/// Computes `vice6 convert` coverage counts, saturating `not_covered` at 0
+/// when `warmed + bad + no_host_pipeline > known`.
+pub(crate) fn convert_coverage(
+    shaders_in_cache: Option<usize>,
+    known: Option<usize>,
+    warmed: Option<usize>,
+    in_library: Option<usize>,
+    bad: Option<usize>,
+    no_host_pipeline: Option<usize>,
+) -> ConvertCoverage {
+    let not_covered = match (known, warmed, bad, no_host_pipeline) {
+        (Some(k), Some(w), Some(b), Some(r)) => {
+            Some(k.saturating_sub(w).saturating_sub(b).saturating_sub(r))
+        }
+        _ => None,
+    };
+    ConvertCoverage {
+        shaders_in_cache,
+        known,
+        warmed,
+        in_library,
+        bad,
+        no_host_pipeline,
+        not_covered,
+    }
+}
+
+impl std::fmt::Display for ConvertCoverage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let field = |v: Option<usize>| match v {
+            Some(n) => n.to_string(),
+            None => "?".to_owned(),
+        };
+        writeln!(f, "Convert: {} shaders in the cache", field(self.shaders_in_cache))?;
+        write!(
+            f,
+            "Convert: {} pipelines known, {} warmed, {} in the pipeline library, {} bad, {} have no host pipeline, {} not covered",
+            field(self.known),
+            field(self.warmed),
+            field(self.in_library),
+            field(self.bad),
+            field(self.no_host_pipeline),
+            field(self.not_covered),
+        )
+    }
+}
+
+pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>) -> Result<WarmSummary> {
     let dir = folder()?;
     if let Some(these) = these {
-        return make(&dir, &these);
+        make(&dir, &these)?;
+        return Ok(WarmSummary::default());
     }
     let began = Instant::now();
     // (A first preload on a PC no run has written pipelines down on yet: none known.)
@@ -205,7 +281,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         all.len()
     );
     let total = all.len();
-    let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
+    let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize, HashSet::<usize>::new()));
     let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
     // (Read back by the runs: these are made beside the others, not before.)
     let made = Mutex::new(Vec::<usize>::new());
@@ -234,7 +310,11 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                                 lock(&answered).insert(n);
                                 let mut state = lock(&state);
                                 state.0.push(ms);
-                                state.1 += usize::from(!there);
+                                if there {
+                                    state.3.insert(n);
+                                } else {
+                                    state.1 += 1;
+                                }
                                 let count = state.0.len();
                                 if count.is_multiple_of(1000) {
                                     println!("{count} of {}, {:.0} s", total, began.elapsed().as_secs_f64());
@@ -284,7 +364,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         }
         println!("{} pipelines were not made (their processes ended early); making them again, round {} of {ROUNDS}", todo.len(), round + 1);
     }
-    let (mut times, refused, crashed) = state.into_inner().unwrap_or_else(|e| e.into_inner());
+    let (mut times, refused, crashed, made_indices) = state.into_inner().unwrap_or_else(|e| e.into_inner());
     times.sort_by(f64::total_cmp);
     let at = |q: f64| times.get((times.len() as f64 * q) as usize).copied().unwrap_or(0.0);
     println!(
@@ -305,7 +385,30 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
             fill_library(&dir, &names, &marks, &made, &done_out)?;
         }
     }
-    Ok(())
+    let warmed = count_warmed(&candidates, &names, &done, &made_indices, again);
+    Ok(WarmSummary { refused, warmed })
+}
+
+/// Known candidate pipelines made after `run` ends: those reused from `done`
+/// plus those made this run (and any candidate sharing their name).
+fn count_warmed(
+    candidates: &[usize],
+    names: &std::collections::HashMap<usize, String>,
+    done: &HashSet<&str>,
+    made_indices: &HashSet<usize>,
+    again: bool,
+) -> usize {
+    let made_names: HashSet<&str> = made_indices
+        .iter()
+        .filter_map(|n| names.get(n).map(String::as_str))
+        .collect();
+    candidates
+        .iter()
+        .filter(|n| match names.get(n) {
+            Some(name) => (!again && done.contains(name.as_str())) || made_names.contains(name.as_str()),
+            None => made_indices.contains(n),
+        })
+        .count()
 }
 
 /// The library's file in the pipelines folder (`pipeline/library.rs`).
@@ -424,7 +527,7 @@ fn library_workers(jobs: Option<usize>, pipelines: usize) -> usize {
 /// them and they come quickly; those that ended a process are left out. Not
 /// all the known ones: one process holding the compiler's memory for 88,000
 /// pipelines is what `AT_ONCE` keeps `run` from.
-pub fn into_library(jobs: Option<usize>) -> Result<()> {
+pub fn into_library(jobs: Option<usize>) -> Result<LibrarySummary> {
     let dir = folder()?;
     let cfg = vice6_core::Config::load()?;
     known::use_library(cfg.cache_subdir("shaders")?);
@@ -464,13 +567,18 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
         }
     });
     known::keep_library();
+    let in_library = made.load(Ordering::Relaxed);
     println!(
         "{} of {} in the pipeline library in {:.0} s",
-        made.load(Ordering::Relaxed),
+        in_library,
         all.len(),
         began.elapsed().as_secs_f64()
     );
-    Ok(())
+    Ok(LibrarySummary {
+        known: keys.len(),
+        bad: bad.len(),
+        in_library,
+    })
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -690,5 +798,50 @@ mod tests {
         assert_ne!(a, mark_fingerprint("driver2+samplers", "p", "card", false));
         assert_ne!(a, mark_fingerprint("driver+samplers", "p2", "card", false));
         assert_ne!(a, mark_fingerprint("driver+samplers", "p", "card2", false));
+    }
+
+    #[test]
+    fn convert_coverage_computes_not_covered_and_saturates() {
+        let normal = convert_coverage(Some(31000), Some(60672), Some(60665), Some(900), Some(2), Some(3));
+        assert_eq!(normal.not_covered, Some(2));
+        assert_eq!(
+            normal.to_string(),
+            "Convert: 31000 shaders in the cache\n\
+             Convert: 60672 pipelines known, 60665 warmed, 900 in the pipeline library, 2 bad, 3 have no host pipeline, 2 not covered"
+        );
+
+        let saturated = convert_coverage(Some(100), Some(10), Some(6), Some(2), Some(4), Some(3));
+        assert_eq!(saturated.not_covered, Some(0));
+        assert_eq!(
+            saturated.to_string(),
+            "Convert: 100 shaders in the cache\n\
+             Convert: 10 pipelines known, 6 warmed, 2 in the pipeline library, 4 bad, 3 have no host pipeline, 0 not covered"
+        );
+
+        let missing = convert_coverage(None, Some(10), None, Some(4), Some(1), Some(2));
+        assert_eq!(missing.not_covered, None);
+        assert_eq!(
+            missing.to_string(),
+            "Convert: ? shaders in the cache\n\
+             Convert: 10 pipelines known, ? warmed, 4 in the pipeline library, 1 bad, 2 have no host pipeline, ? not covered"
+        );
+    }
+
+    #[test]
+    fn count_warmed_combines_reused_made_and_twins_and_excludes_refused() {
+        let candidates = [0, 1, 2, 3, 4];
+        let names = std::collections::HashMap::from([
+            (0, name('a').unwrap()),
+            (1, name('b').unwrap()),
+            (2, name('b').unwrap()),
+            (3, name('c').unwrap()),
+        ]);
+        let done_a = name('a').unwrap();
+        let done = HashSet::from([done_a.as_str()]);
+        // 0 reused, 1 made (2 shares its name), 3 refused, 4 unnamed and refused.
+        let made = HashSet::from([1]);
+        assert_eq!(count_warmed(&candidates, &names, &done, &made, false), 3);
+        // With `again = true`, reused `done` entries are not counted unless made this run.
+        assert_eq!(count_warmed(&candidates, &names, &done, &made, true), 2);
     }
 }

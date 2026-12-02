@@ -100,6 +100,9 @@ impl Preload {
     /// Takes in one line; whether it was one of the preload's.
     pub(crate) fn feed(&mut self, line: &str) -> bool {
         let t = line.trim();
+        if t.starts_with("Convert:") {
+            return false;
+        }
         if let Some((n, rest)) = number(t) {
             if let Some(rest) = rest.strip_prefix(" shaders in the cache, ") {
                 self.enter(Step::Shaders);
@@ -212,5 +215,26 @@ mod tests {
         let mut p = Preload::begin("1 shaders in the cache, file 1 of 9 (11 %, 0 % of bytes), 0 s").unwrap();
         assert!(!p.feed("pipeline 12 abc: no host pipeline"));
         assert!(!p.feed("3 of 4 things"));
+    }
+
+    #[test]
+    fn convert_transcript_reaches_done_and_ignores_convert_summary_lines() {
+        let mut p = Preload::begin("25000 shaders in the cache, file 812 of 2410 (33 %, 41 % of bytes), 173 s").unwrap();
+        assert!(p.feed("31000 shaders in the cache, 12 do not translate, 300 s"));
+        assert!(!p.feed("Pipeline warm-up: every known pipeline (--all)"));
+        assert!(p.feed(
+            "60672 pipelines known, 60672 to warm, named in 1.2 s (3 have no host pipeline here); \
+             10 made before by what is in them (x, on y), 2 the same as another, 0 bad; 4000 to make, 16 processes"
+        ));
+        assert!(p.feed("4000 made in 80 s (3 have no host pipeline, 0 ended their process); ms each: median 1.0"));
+        assert!(p.feed("into the pipeline library: 900 pipelines (loading and slow ones), 16 threads"));
+        assert!(p.feed("900 of 900 in the pipeline library in 6 s"));
+        assert!(!p.feed("Convert: 31000 shaders in the cache"));
+        assert!(!p.feed(
+            "Convert: 60672 pipelines known, 60669 warmed, 900 in the pipeline library, 0 bad, 3 have no host pipeline, 0 not covered"
+        ));
+        assert_eq!((p.step, p.count, p.overall()), (Step::Library, Some((900, 900)), Some(1.0)));
+        assert!(p.feed("Shaders preloaded in 7.5 min. Starting the game."));
+        assert_eq!((p.step, p.overall(), p.ended.as_deref()), (Step::Starting, Some(1.0), Some("Shaders preloaded in 7.5 min.")));
     }
 }

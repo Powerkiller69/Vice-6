@@ -1316,6 +1316,19 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
     library::use_pipeline_cache(dir);
 }
 
+/// Formats the per-run AOT translation and pipeline summary line.
+#[cfg(any(windows, test))]
+fn format_aot_summary(
+    translations: u64,
+    pipelines_built: u64,
+    pipelines_loaded: u64,
+    refused: usize,
+) -> String {
+    format!(
+        "aot: translations={translations} pipelines_built={pipelines_built} pipelines_loaded={pipelines_loaded} refused={refused}"
+    )
+}
+
 /// Saves the pipeline cache now if anything was added (at the end of a
 /// title's run: a library grown too large is rebuilt with the pipelines the
 /// run used, `library::finish`).
@@ -1323,10 +1336,31 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
 pub fn save_pipeline_cache() {
     refused::summary(true);
     library::finish();
+    let (_, translations) = crate::shader_cache::counts();
+    let line = format_aot_summary(
+        translations,
+        library::MADE.load(std::sync::atomic::Ordering::Relaxed),
+        library::LOADED.load(std::sync::atomic::Ordering::Relaxed),
+        refused::count(),
+    );
+    tracing::info!("{line}");
+    eprintln!("{line}");
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn aot_summary_formats_expected_fields() {
+        assert_eq!(
+            super::format_aot_summary(0, 0, 0, 0),
+            "aot: translations=0 pipelines_built=0 pipelines_loaded=0 refused=0"
+        );
+        assert_eq!(
+            super::format_aot_summary(123, 45, 6789, 2),
+            "aot: translations=123 pipelines_built=45 pipelines_loaded=6789 refused=2"
+        );
+    }
+
     /// `GetInformationX` (slot 0x58) fails for both of its types and leaves
     /// the blob null, whatever the caller's pointer held.
     #[test]

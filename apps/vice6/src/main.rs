@@ -465,6 +465,17 @@ enum Command {
         #[arg(long)]
         all: bool,
     },
+    /// Convert every shader and every known pipeline ahead of play (same as
+    /// `preload --all`), then print a coverage summary.
+    #[cfg(windows)]
+    Convert {
+        /// The title's folder (default: the configured game folder).
+        paths: Vec<PathBuf>,
+        /// Positive worker count for each step (default: `VICE6_PRELOAD_JOBS`,
+        /// else each step's own).
+        #[arg(long)]
+        jobs: Option<NonZeroUsize>,
+    },
     /// Delete the shaders and pipelines made so far from the cache (the F1
     /// menu's "CLEAR SHADER CACHE" has the launcher do this before the title
     /// starts again). The translated title, settings, saves and logs stay;
@@ -663,7 +674,13 @@ fn main() -> Result<()> {
     // and standalone shaders/warm/preload clear stale translator artifacts and
     // stamp `translator.txt` so the next `vice6 play` keeps what they built.
     #[cfg(windows)]
-    if matches!(cli.command, Command::Shaders { .. } | Command::Warm { .. } | Command::Preload { .. }) {
+    if matches!(
+        cli.command,
+        Command::Shaders { .. }
+            | Command::Warm { .. }
+            | Command::Preload { .. }
+            | Command::Convert { .. }
+    ) {
         let named_cache = std::env::var_os("VICE6_CACHE_DIR").is_some();
         play::apply_defaults();
         if !matches!(cli.command, Command::Warm { these: Some(_), .. }) {
@@ -711,35 +728,17 @@ fn main() -> Result<()> {
             translate::run(paths, validate, pipelines, list, jobs)
         }
         Command::Shaders { paths, jobs } => {
-            translate::precompile(paths, jobs.map(NonZeroUsize::get))
+            translate::precompile(paths, jobs.map(NonZeroUsize::get)).map(|_| ())
         }
         #[cfg(windows)]
-        Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
+        Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these).map(|_| ()),
         #[cfg(windows)]
-        Command::Preload { paths, jobs, used, all } => {
-            // The launcher and the F1 menu's restart pass it as a switch.
-            let jobs = jobs
-                .or_else(|| std::env::var("VICE6_PRELOAD_JOBS").ok()?.trim().parse().ok())
-                .filter(|&n| n > 0);
-            if let Some(n) = jobs {
-                println!("Preloading on {n} threads at a time (VICE6_PRELOAD_JOBS / --jobs).");
-            }
-            play::explain_preload();
-            translate::precompile(paths, jobs)?;
-            let recorded = warm::used_pipelines_recorded()?;
-            let used = preload_used(used, all, recorded);
-            println!(
-                "Pipeline warm-up: {}",
-                if used {
-                    "only pipelines used by earlier runs (--all warms every known pipeline)"
-                } else if recorded {
-                    "every known pipeline (--all)"
-                } else {
-                    "every known pipeline (no earlier run left a list of enough pipelines; --used skips the full warm-up)"
-                }
-            );
-            warm::run(jobs, None, false, used, None)?;
-            warm::into_library(jobs)
+        Command::Preload { paths, jobs, used, all } => run_preload(paths, jobs, used, all).map(|_| ()),
+        #[cfg(windows)]
+        Command::Convert { paths, jobs } => {
+            let coverage = run_preload(paths, jobs.map(NonZeroUsize::get), false, true)?;
+            println!("{coverage}");
+            Ok(())
         }
         #[cfg(windows)]
         Command::ClearShaders => play::clear_shaders(),
@@ -876,6 +875,41 @@ fn report_policy_violations<P: AsRef<Path>>(
         "configuration has {violations} policy violation(s)"
     );
     Ok(())
+}
+
+#[cfg(windows)]
+fn run_preload(paths: Vec<PathBuf>, jobs: Option<usize>, used: bool, all: bool) -> Result<warm::ConvertCoverage> {
+    // The launcher and the F1 menu's restart pass it as a switch.
+    let jobs = jobs
+        .or_else(|| std::env::var("VICE6_PRELOAD_JOBS").ok()?.trim().parse().ok())
+        .filter(|&n| n > 0);
+    if let Some(n) = jobs {
+        println!("Preloading on {n} threads at a time (VICE6_PRELOAD_JOBS / --jobs).");
+    }
+    play::explain_preload();
+    let shaders_in_cache = translate::precompile(paths, jobs)?;
+    let recorded = warm::used_pipelines_recorded()?;
+    let used = preload_used(used, all, recorded);
+    println!(
+        "Pipeline warm-up: {}",
+        if used {
+            "only pipelines used by earlier runs (--all warms every known pipeline)"
+        } else if recorded {
+            "every known pipeline (--all)"
+        } else {
+            "every known pipeline (no earlier run left a list of enough pipelines; --used skips the full warm-up)"
+        }
+    );
+    let warmed = warm::run(jobs, None, false, used, None)?;
+    let library = warm::into_library(jobs)?;
+    Ok(warm::convert_coverage(
+        Some(shaders_in_cache),
+        Some(library.known),
+        Some(warmed.warmed),
+        Some(library.in_library),
+        Some(library.bad),
+        Some(warmed.refused),
+    ))
 }
 
 #[cfg(windows)]
@@ -1096,6 +1130,39 @@ mod tests {
         use clap::Parser;
 
         assert!(super::Cli::try_parse_from(["vice6", "preload", "--used", "--all"]).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn convert_parses_paths_and_jobs() {
+        use clap::Parser;
+        use std::path::PathBuf;
+
+        let cli = Cli::try_parse_from(["vice6", "convert"]).unwrap();
+        match cli.command {
+            Command::Convert { paths, jobs } => {
+                assert!(paths.is_empty());
+                assert_eq!(jobs, None);
+            }
+            _ => unreachable!("expected convert"),
+        }
+
+        let cli = Cli::try_parse_from(["vice6", "convert", "dir-a", "dir-b", "--jobs", "6"]).unwrap();
+        match cli.command {
+            Command::Convert { paths, jobs } => {
+                assert_eq!(paths, vec![PathBuf::from("dir-a"), PathBuf::from("dir-b")]);
+                assert_eq!(jobs.map(usize::from), Some(6));
+            }
+            _ => unreachable!("expected convert"),
+        }
+
+        for job_args in [&["--jobs", "0"][..], &["--jobs=-1"][..]] {
+            let err = Cli::try_parse_from(["vice6", "convert"].into_iter().chain(job_args.iter().copied()))
+                .err()
+                .expect("invalid --jobs");
+            assert_eq!(err.exit_code(), 2);
+            assert!(err.to_string().contains("--jobs"), "{err}");
+        }
     }
 
 }

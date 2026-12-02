@@ -325,6 +325,12 @@ pub(crate) fn untranslated(hash: &str) {
     });
 }
 
+/// Number of distinct host pipelines refused since the start.
+pub(crate) fn count() -> usize {
+    let seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    seen.as_ref().map_or(0, |s| s.keys.len())
+}
+
 /// The one line for a tester to send: refused pipelines by reason and the
 /// shaders that do not translate. `always` for the line at exit; otherwise
 /// only when something changed since the last one.
