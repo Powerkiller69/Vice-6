@@ -1,0 +1,51 @@
+[package]
+name = "vice6"
+description = "Command-line front end: inspect, census, convert, run."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+vice6-core.workspace = true
+vice6-pe.workspace = true
+vice6-loader.workspace = true
+vice6-hle.workspace = true
+vice6-shader = { workspace = true, features = ["host"] }
+vice6-game.workspace = true
+vice6-formats.workspace = true
+anyhow.workspace = true
+blake3.workspace = true
+memchr.workspace = true
+clap.workspace = true
+walkdir.workspace = true
+serde.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# The main monitor's size, for the output size's default (`native_1440p::size`).
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+# The first start's folder picker (`pick.rs`): Windows' own File Open dialog.
+windows = { workspace = true, features = ["Win32_System_Com", "Win32_UI_Shell", "Win32_UI_Shell_Common"] }
+# The launcher a double click opens.
+eframe.workspace = true
+image.workspace = true
+
+[features]
+# Debug-level logs and the debugging switches (frame capture, stack dumps,
+# the host debug layer, scripted keys). Off in a plain release build.
+diagnostics = [
+    "vice6-core/diagnostics",
+    "vice6-hle/diagnostics",
+    "vice6-loader/diagnostics",
+    "vice6-shader/diagnostics",
+]
+# The A/B switches (`VICE6_AB`) in a build without the rest of diagnostics.
+ab = ["vice6-hle/ab"]
+
+[lints]
+workspace = true
